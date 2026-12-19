@@ -1,0 +1,7 @@
+<resources>
+    <string name="app_name">SplitStream Audio</string>
+    <string name="qs_tile_label">SplitStream</string>
+    <string name="session_listener_label">SplitStream Media Session Detector</string>
+    <string name="notification_channel_name">Dual-Stream Playback</string>
+    <string name="notification_channel_desc">Shows active Stream A and Stream B targets</string>
+</resources>

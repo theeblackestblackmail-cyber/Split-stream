@@ -1,0 +1,6 @@
+{
+  "name": "SplitStream Audio",
+  "description": "Multi-output audio router, dual-stream player, and native Android Kotlin Jetpack Compose studio inspired by Samsung One UI Media Output.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
