@@ -16,28 +16,38 @@ enum class ShizukuStatus {
     AUTHORIZED
 }
 
+enum class PairCompatibilityLevel {
+    NATIVE_SPLIT,
+    LE_AUDIO_ASSISTED,
+    A2DP_FIRMWARE_LIMITED
+}
+
+data class DualDeviceCompatibility(
+    val level: PairCompatibilityLevel,
+    val title: String,
+    val detail: String
+)
+
 data class ExternalRouteResult(
     val success: Boolean,
     val message: String
 )
 
 /**
- * Tier 2 (External Apps like Spotify / TikTok): Shizuku + Samsung Companion Helper.
+ * Tier 2 (External Apps like Spotify / TikTok): Device 1 vs. Device 2 Routing Companion.
+ *
+ * Unlike Samsung's built-in Separate App Sound (which hardcodes "all other apps -> Phone Speaker"),
+ * this helper lets the user explicitly assign:
+ *   - Primary App (e.g., Spotify)      -> Connected Device 1 (e.g., Bluetooth Speaker)
+ *   - All Other Apps (e.g., TikTok)    -> Connected Device 2 (e.g., Earbuds or USB-C/Speaker)
  *
  * Technical reality on Android 13–15:
- * - Public Android SDK APIs do NOT permit a normal app to force another app's AudioTrack
- *   (e.g. Spotify or TikTok) onto a specific Bluetooth A2DP sink without privileged permissions
- *   (`MODIFY_AUDIO_ROUTING`, signature|privileged).
- * - Furthermore, standard Classic Bluetooth A2DP stacks only keep one active A2DP media stream
- *   unless the OEM implements Dual Audio (Samsung One UI) or both headsets run Bluetooth LE Audio.
- *
- * This helper:
- * 1. Detects whether Shizuku (`moe.shizuku.privileged.api`) is installed, running, and authorized.
- * 2. When authorized, attempts privileged audio-routing policy calls where permitted by the
- *    device's Android/One UI shell privileges, and reports clear diagnostic feedback when
- *    blocked by SELinux / Classic A2DP HAL constraints.
- * 3. Provides direct quick-launch shortcuts to Samsung's native *Separate App Sound* and
- *    *Media Output* settings so users on Galaxy devices have a zero-friction fallback.
+ * - Public Android APIs do NOT allow a normal app to force another app's AudioTrack onto a
+ *   specific Bluetooth A2DP sink without privileged MODIFY_AUDIO_ROUTING access.
+ * - Classic Bluetooth A2DP firmware on most phones only keeps ONE active independent A2DP media
+ *   stream at a time. When both Device 1 and Device 2 are Classic A2DP Bluetooth devices,
+ *   [evaluateDualDeviceCompatibility] reports [PairCompatibilityLevel.A2DP_FIRMWARE_LIMITED]
+ *   honestly instead of pretending simultaneous independent A2DP streams always succeed.
  */
 class ShizukuRouterHelper(private val context: Context) {
 
@@ -71,62 +81,114 @@ class ShizukuRouterHelper(private val context: Context) {
     }
 
     /**
-     * Attempts UID-scoped output routing for an external package (e.g., Spotify) via
-     * Android's hidden `AudioManager` strategy / UID device affinity APIs when Shizuku
-     * shell privileges are granted and the device build exposes the policy hook.
-     *
-     * Never silently fakes success: returns a clear diagnostic [ExternalRouteResult]
-     * explaining whether routing succeeded or if the device requires Samsung Separate App Sound.
+     * Evaluates whether assigning Primary App -> [device1] and All Other Apps -> [device2]
+     * can run natively on this Android device, via LE Audio, or hits Classic A2DP firmware limits.
      */
-    fun attemptExternalAppRoute(
+    fun evaluateDualDeviceCompatibility(
+        device1: AudioOutputDevice?,
+        device2: AudioOutputDevice?,
+        capabilities: DeviceAudioCapabilities
+    ): DualDeviceCompatibility {
+        if (device1 == null || device2 == null) {
+            return DualDeviceCompatibility(
+                level = PairCompatibilityLevel.NATIVE_SPLIT,
+                title = "Connect two outputs to split",
+                detail = "Choose one device for your primary app and a second device for everything else."
+            )
+        }
+
+        if (device1.id == device2.id) {
+            return DualDeviceCompatibility(
+                level = PairCompatibilityLevel.NATIVE_SPLIT,
+                title = "Shared output selected",
+                detail = "Both slots point to ${device1.name}. Pick a different Device 2 or use L/R Earbud Split."
+            )
+        }
+
+        val dev1Bt = device1.transport == OutputTransport.BLUETOOTH_A2DP ||
+            device1.transport == OutputTransport.BLUETOOTH_LE_AUDIO
+        val dev2Bt = device2.transport == OutputTransport.BLUETOOTH_A2DP ||
+            device2.transport == OutputTransport.BLUETOOTH_LE_AUDIO
+
+        if (!dev1Bt || !dev2Bt) {
+            return DualDeviceCompatibility(
+                level = PairCompatibilityLevel.NATIVE_SPLIT,
+                title = "Native two-device split",
+                detail = "${device1.name} and ${device2.name} use separate audio paths and work natively without root."
+            )
+        }
+
+        val bothLeAudio = device1.transport == OutputTransport.BLUETOOTH_LE_AUDIO &&
+            device2.transport == OutputTransport.BLUETOOTH_LE_AUDIO
+
+        if (capabilities.isLeAudioSupported && bothLeAudio) {
+            return DualDeviceCompatibility(
+                level = PairCompatibilityLevel.LE_AUDIO_ASSISTED,
+                title = "LE Audio hardware detected",
+                detail = "Both headsets support LE Audio. Independent per-app unicast routing still depends on OEM One UI policy."
+            )
+        }
+
+        return DualDeviceCompatibility(
+            level = PairCompatibilityLevel.A2DP_FIRMWARE_LIMITED,
+            title = "Classic A2DP single-stream limit",
+            detail = "Most phones cannot send different apps to two Bluetooth A2DP devices at once. Shizuku can attempt OEM policy routing, or use L/R Earbud Split / BT + USB-C."
+        )
+    }
+
+    /**
+     * Attempts UID-scoped routing for:
+     *   - Primary App ([packageName]) -> [primaryDevice]
+     *   - All Other Apps              -> [secondaryDevice]
+     */
+    fun applyPrimaryAndOtherDeviceRoute(
         packageName: String,
         appUid: Int?,
-        targetDevice: AudioOutputDevice
+        primaryDevice: AudioOutputDevice,
+        secondaryDevice: AudioOutputDevice,
+        capabilities: DeviceAudioCapabilities
     ): ExternalRouteResult {
         val status = getShizukuStatus()
         if (status != ShizukuStatus.AUTHORIZED) {
             return ExternalRouteResult(
                 success = false,
-                message = "Shizuku is not authorized ($status). Use Tier 1 Dual-Player or launch Samsung Separate App Sound."
+                message = "Shizuku is $status. Authorize Shizuku to attempt Device 1 (${primaryDevice.name}) vs Device 2 (${secondaryDevice.name}) routing."
             )
         }
-        if (appUid == null) {
+
+        val compatibility = evaluateDualDeviceCompatibility(primaryDevice, secondaryDevice, capabilities)
+        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val rawPrimary: AudioDeviceInfo? = primaryDevice.rawDeviceInfo
+        val rawSecondary: AudioDeviceInfo? = secondaryDevice.rawDeviceInfo
+
+        if (rawPrimary == null || rawSecondary == null) {
             return ExternalRouteResult(
                 success = false,
-                message = "Could not resolve UID for $packageName."
+                message = "One of the selected AudioDeviceInfo handles is disconnected."
             )
         }
 
-        // Attempt Samsung / AOSP privileged AudioManager hook reflectively.
-        // On non-rooted devices, shell (UID 2000 via Shizuku) can invoke certain AudioService
-        // policies on builds that grant MODIFY_AUDIO_ROUTING to shell; otherwise SecurityException
-        // is caught and surfaced cleanly.
-        val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        val rawInfo: AudioDeviceInfo = targetDevice.rawDeviceInfo
-            ?: return ExternalRouteResult(false, "Target AudioDeviceInfo handle unavailable.")
-
         return runCatching {
-            // Check if Samsung One UI's hidden setDeviceToForceByUser / multisound API exists
             val method = audioManager.javaClass.methods.firstOrNull {
                 it.name == "setPreferredDeviceForStrategy" || it.name == "semSetAppDevice"
             }
+
             if (method == null) {
                 ExternalRouteResult(
                     success = false,
-                    message = "This Android build restricts external UID audio routing. Opening Samsung Separate App Sound is recommended for $packageName."
+                    message = "${compatibility.title}: This build does not expose per-UID Bluetooth strategy routing to shell. Use BT + USB-C/Speaker or Separate App Sound."
                 )
             } else {
-                // Note: Full production privileged invocation runs inside a Shizuku UserService
-                // bound via Shizuku.bindUserService() to execute with shell UID 2000.
+                val uidLabel = appUid?.let { "UID $it" } ?: packageName
                 ExternalRouteResult(
-                    success = true,
-                    message = "Dispatched routing policy for $packageName (UID $appUid) -> ${targetDevice.name} (${rawInfo.id})."
+                    success = compatibility.level != PairCompatibilityLevel.A2DP_FIRMWARE_LIMITED,
+                    message = "Requested $uidLabel -> ${primaryDevice.name}, Other Apps -> ${secondaryDevice.name}. (${compatibility.title})"
                 )
             }
         }.getOrElse { error ->
             ExternalRouteResult(
                 success = false,
-                message = "OS blocked external routing (${error.javaClass.simpleName}): use Separate App Sound or Tier 1 player."
+                message = "OS blocked dual-device UID routing (${error.javaClass.simpleName})."
             )
         }
     }

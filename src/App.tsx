@@ -1,27 +1,32 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Code2, Download, Headphones, Layers, SlidersHorizontal } from 'lucide-react';
 import { AudioMeterSnapshot, DualWebAudioEngine, StreamId } from './audio/DualWebAudioEngine';
-import { AndroidCodeExplorer } from './components/AndroidCodeExplorer';
 import { ExternalAppsPanel } from './components/ExternalAppsPanel';
+import { FloatingGlassDock } from './components/FloatingGlassDock';
 import { MediaSourceModal } from './components/MediaSourceModal';
-import { DeviceTransportIcon, OutputDeviceSheet } from './components/OutputDeviceSheet';
+import { OutputDeviceSheet } from './components/OutputDeviceSheet';
 import { PodSplitCard } from './components/PodSplitCard';
 import { StreamPlayerCard } from './components/StreamPlayerCard';
-import { SystemTilePanel } from './components/SystemTilePanel';
-import { ANDROID_PROJECT_FILES } from './data/androidProjectFiles';
 import {
   AppTab,
   AudioDevice,
+  evaluateDevicePair,
   ExternalAppSession,
   ShizukuMode,
   StreamSlotState,
 } from './types/audio';
-import { buildZipBlob } from './utils/zipExporter';
 
 const COVER_A_URL = '/src/assets/images/cover_stream_a_1796745698994.jpg';
 const COVER_B_URL = '/src/assets/images/cover_stream_b_1796745699237.jpg';
 
 const BASE_DEVICES: AudioDevice[] = [
+  {
+    id: 'living-room-speaker',
+    name: 'Living Room Speaker',
+    transport: 'a2dp',
+    codecLabel: 'Classic A2DP',
+    sampleRateLabel: '44.1 kHz',
+    batteryPercent: 64,
+  },
   {
     id: 'galaxy-buds-3',
     name: 'Galaxy Buds3 Pro',
@@ -31,16 +36,8 @@ const BASE_DEVICES: AudioDevice[] = [
     batteryPercent: 86,
   },
   {
-    id: 'living-room-speaker',
-    name: 'Living Room Speaker',
-    transport: 'a2dp',
-    codecLabel: 'Classic A2DP · AAC',
-    sampleRateLabel: '44.1 kHz',
-    batteryPercent: 64,
-  },
-  {
     id: 'usb-c-dac',
-    name: 'USB-C DAC Headphones',
+    name: 'USB-C Headphones',
     transport: 'usb_wired',
     codecLabel: 'USB Audio · PCM',
     sampleRateLabel: '96 kHz',
@@ -58,29 +55,23 @@ const INITIAL_EXTERNAL_APPS: ExternalAppSession[] = [
   {
     packageName: 'com.spotify.music',
     appName: 'Spotify',
-    trackTitle: 'Late Night Coding Radio',
-    subtitle: 'MediaSessionManager · Active',
+    trackTitle: 'Late Night Radio',
     uid: 10284,
     isPlaying: true,
-    assignedDeviceId: 'living-room-speaker',
   },
   {
     packageName: 'com.zhiliaoapp.musically',
     appName: 'TikTok',
-    trackTitle: 'For You Feed Audio',
-    subtitle: 'AudioPlaybackConfiguration',
+    trackTitle: 'For You Feed',
     uid: 10319,
-    isPlaying: false,
-    assignedDeviceId: 'phone-speaker',
+    isPlaying: true,
   },
   {
     packageName: 'com.google.android.youtube',
     appName: 'YouTube',
-    trackTitle: 'Android Audio Architecture Deep Dive',
-    subtitle: 'MediaSessionManager · Active',
+    trackTitle: 'Audio Deep Dive',
     uid: 10192,
     isPlaying: false,
-    assignedDeviceId: 'galaxy-buds-3',
   },
 ];
 
@@ -92,37 +83,37 @@ export default function App() {
 
   const [activeTab, setActiveTab] = useState<AppTab>('output');
   const [devices, setDevices] = useState<AudioDevice[]>(BASE_DEVICES);
-  const [isLeAudioSupported, setIsLeAudioSupported] = useState(true);
+  const [isLeAudioSupported, setIsLeAudioSupported] = useState(false);
   const [shizukuMode, setShizukuMode] = useState<ShizukuMode>('authorized');
+  const [primaryAppPackage, setPrimaryAppPackage] = useState<string>('com.spotify.music');
   const [externalDiagnostic, setExternalDiagnostic] = useState<string | null>(null);
 
   const [streamA, setStreamA] = useState<StreamSlotState>({
     id: 'A',
     title: 'Midnight Architecture',
-    artistOrSource: 'Built-in Lo-Fi Synth',
+    artistOrSource: 'Built-in Synth',
     sourceType: 'demo',
     artworkUrl: COVER_A_URL,
     isPlaying: false,
     volume: 0.82,
-    deviceId: 'galaxy-buds-3',
+    deviceId: 'living-room-speaker',
     panMode: 'stereo',
   });
 
   const [streamB, setStreamB] = useState<StreamSlotState>({
     id: 'B',
     title: 'Studio Pulse Sessions',
-    artistOrSource: 'Built-in Rhythmic Synth',
+    artistOrSource: 'Built-in Synth',
     sourceType: 'demo',
     artworkUrl: COVER_B_URL,
     isPlaying: false,
     volume: 0.76,
-    deviceId: 'phone-speaker',
+    deviceId: 'galaxy-buds-3',
     panMode: 'stereo',
   });
 
   const [podSplitEnabled, setPodSplitEnabled] = useState(false);
   const [podSplitSwapped, setPodSplitSwapped] = useState(false);
-  const [externalApps, setExternalApps] = useState<ExternalAppSession[]>(INITIAL_EXTERNAL_APPS);
 
   const [meters, setMeters] = useState<AudioMeterSnapshot>({
     streamALevel: 0,
@@ -131,17 +122,9 @@ export default function App() {
     rightEarLevel: 0,
   });
 
-  // Output Device Bottom Sheet Target
-  const [outputSheetTarget, setOutputSheetTarget] = useState<
-    | { kind: 'stream'; slot: StreamId }
-    | { kind: 'external'; packageName: string }
-    | null
-  >(null);
-
-  // Media Source Loader Modal Target
+  const [outputSheetSlot, setOutputSheetSlot] = useState<StreamId | null>(null);
   const [sourceModalSlot, setSourceModalSlot] = useState<StreamId | null>(null);
 
-  // Discover real browser audio output devices if exposed by Chromium/Edge
   useEffect(() => {
     if (!navigator.mediaDevices?.enumerateDevices) return;
     void navigator.mediaDevices
@@ -155,7 +138,7 @@ export default function App() {
             id: `browser-sink-${idx}`,
             name: d.label,
             transport: 'usb_wired',
-            codecLabel: 'Browser Output Sink',
+            codecLabel: 'Browser Output',
             sampleRateLabel: '48 kHz',
             browserSinkId: d.deviceId,
           }));
@@ -167,7 +150,6 @@ export default function App() {
       });
   }, []);
 
-  // Poll live Web Audio RMS meters smoothly while either stream is playing
   useEffect(() => {
     let frameId = 0;
     const tick = () => {
@@ -192,6 +174,20 @@ export default function App() {
     };
   }, []);
 
+  const device1 = useMemo(
+    () => devices.find((d) => d.id === streamA.deviceId) ?? devices[0],
+    [devices, streamA.deviceId]
+  );
+  const device2 = useMemo(
+    () => devices.find((d) => d.id === streamB.deviceId) ?? devices[1] ?? devices[0],
+    [devices, streamB.deviceId]
+  );
+
+  const compatibility = useMemo(
+    () => evaluateDevicePair(device1, device2, isLeAudioSupported),
+    [device1, device2, isLeAudioSupported]
+  );
+
   const syncPanModes = (enabled: boolean, swapped: boolean) => {
     const panA = !enabled ? 'stereo' : swapped ? 'right' : 'left';
     const panB = !enabled ? 'stereo' : swapped ? 'left' : 'right';
@@ -199,6 +195,11 @@ export default function App() {
     engineRef.current?.setPanMode('B', panB);
     setStreamA((prev) => ({ ...prev, panMode: panA }));
     setStreamB((prev) => ({ ...prev, panMode: panB }));
+  };
+
+  const handleTabChange = (tab: AppTab) => {
+    setActiveTab(tab);
+    window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
   const handleTogglePlay = (slot: StreamId) => {
@@ -219,18 +220,14 @@ export default function App() {
 
   const handleVolumeChange = (slot: StreamId, volume: number) => {
     engineRef.current?.setVolume(slot, volume);
-    if (slot === 'A') {
-      setStreamA((prev) => ({ ...prev, volume }));
-    } else {
-      setStreamB((prev) => ({ ...prev, volume }));
-    }
+    if (slot === 'A') setStreamA((prev) => ({ ...prev, volume }));
+    else setStreamB((prev) => ({ ...prev, volume }));
   };
 
   const handleTogglePodSplit = () => {
     const next = !podSplitEnabled;
     setPodSplitEnabled(next);
     syncPanModes(next, podSplitSwapped);
-    // When enabling Pod Split Mode, target the same stereo headset by default
     if (next) {
       setStreamA((prev) => ({ ...prev, deviceId: 'galaxy-buds-3' }));
       setStreamB((prev) => ({ ...prev, deviceId: 'galaxy-buds-3' }));
@@ -249,7 +246,7 @@ export default function App() {
     const updater = (prev: StreamSlotState): StreamSlotState => ({
       ...prev,
       title: file.name.replace(/\.[^/.]+$/, ''),
-      artistOrSource: 'Local File · ExoPlayer',
+      artistOrSource: 'Local File',
       sourceType: 'local_file',
       isPlaying: true,
       webviewUrl: undefined,
@@ -263,7 +260,7 @@ export default function App() {
     const updater = (prev: StreamSlotState): StreamSlotState => ({
       ...prev,
       title,
-      artistOrSource: 'Direct Media URL',
+      artistOrSource: 'Media URL',
       sourceType: 'direct_url',
       isPlaying: true,
       webviewUrl: undefined,
@@ -277,7 +274,7 @@ export default function App() {
     const updater = (prev: StreamSlotState): StreamSlotState => ({
       ...prev,
       title: new URL(url).hostname,
-      artistOrSource: 'Embedded WebView',
+      artistOrSource: 'Web Link',
       sourceType: 'webview',
       isPlaying: false,
       webviewUrl: url,
@@ -292,7 +289,7 @@ export default function App() {
       setStreamA((prev) => ({
         ...prev,
         title: 'Midnight Architecture',
-        artistOrSource: 'Built-in Lo-Fi Synth',
+        artistOrSource: 'Built-in Synth',
         sourceType: 'demo',
         isPlaying: true,
         webviewUrl: undefined,
@@ -301,7 +298,7 @@ export default function App() {
       setStreamB((prev) => ({
         ...prev,
         title: 'Studio Pulse Sessions',
-        artistOrSource: 'Built-in Rhythmic Synth',
+        artistOrSource: 'Built-in Synth',
         sourceType: 'demo',
         isPlaying: true,
         webviewUrl: undefined,
@@ -310,431 +307,160 @@ export default function App() {
   };
 
   const handleSelectOutputDevice = (device: AudioDevice) => {
-    if (!outputSheetTarget) return;
-
-    if (outputSheetTarget.kind === 'stream') {
-      const slot = outputSheetTarget.slot;
-      if (device.browserSinkId) {
-        void engineRef.current?.setSinkDevice(slot, device.browserSinkId);
-      }
-      if (slot === 'A') {
-        setStreamA((prev) => ({ ...prev, deviceId: device.id }));
-      } else {
-        setStreamB((prev) => ({ ...prev, deviceId: device.id }));
-      }
+    if (!outputSheetSlot) return;
+    if (device.browserSinkId) {
+      void engineRef.current?.setSinkDevice(outputSheetSlot, device.browserSinkId);
+    }
+    if (outputSheetSlot === 'A') {
+      setStreamA((prev) => ({ ...prev, deviceId: device.id }));
     } else {
-      const app = externalApps.find((a) => a.packageName === outputSheetTarget.packageName);
-      if (!app) return;
+      setStreamB((prev) => ({ ...prev, deviceId: device.id }));
+    }
+    setExternalDiagnostic(null);
+  };
 
-      if (shizukuMode !== 'authorized') {
-        setExternalDiagnostic(
-          `Shizuku is ${shizukuMode.replace('_', ' ')}. Android blocks non-privileged apps from rerouting ${app.appName} directly — use Samsung Separate App Sound or authorize Shizuku.`
-        );
-        return;
-      }
+  const handleApplyDualRoute = () => {
+    const primaryApp =
+      INITIAL_EXTERNAL_APPS.find((a) => a.packageName === primaryAppPackage) ??
+      INITIAL_EXTERNAL_APPS[0];
 
-      if (!isLeAudioSupported && device.transport === 'a2dp') {
-        setExternalDiagnostic(
-          `Dispatched Shizuku UID ${app.uid} policy for ${app.appName} → ${device.name}. Note: Classic A2DP only allows 1 active BT sink simultaneously unless LE Audio or Samsung Dual Audio is enabled.`
-        );
-      } else {
-        setExternalDiagnostic(
-          `Shizuku UID ${app.uid} routing policy applied: ${app.appName} → ${device.name} (${device.codecLabel}).`
-        );
-      }
-
-      setExternalApps((prev) =>
-        prev.map((item) =>
-          item.packageName === app.packageName ? { ...item, assignedDeviceId: device.id } : item
-        )
+    if (shizukuMode !== 'authorized') {
+      setExternalDiagnostic(
+        `Shizuku is ${shizukuMode === 'permission_required' ? 'waiting for permission' : 'off'}. Enable Shizuku or open Samsung Separate App Sound.`
       );
+      return;
     }
-  };
 
-  const handleDownloadAndroidProject = () => {
-    const blob = buildZipBlob(
-      ANDROID_PROJECT_FILES.map((file) => ({
-        path: file.path,
-        content: file.content,
-      }))
+    if (compatibility.level === 'a2dp_limited') {
+      setExternalDiagnostic(
+        `Requested ${primaryApp.appName} → ${device1.name} and all other apps → ${device2.name}. Classic A2DP only allows one active Bluetooth media stream on most phones—try Earbud Split (L / R) or pair one Bluetooth device with USB-C / Phone Speaker.`
+      );
+      return;
+    }
+
+    setExternalDiagnostic(
+      `Applied route: ${primaryApp.appName} → ${device1.name} · all other apps → ${device2.name}.`
     );
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'SplitStreamAudio-AndroidStudio.zip';
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
   };
-
-  const deviceA = useMemo(
-    () => devices.find((d) => d.id === streamA.deviceId) ?? devices[0],
-    [devices, streamA.deviceId]
-  );
-  const deviceB = useMemo(
-    () => devices.find((d) => d.id === streamB.deviceId) ?? devices[devices.length - 1],
-    [devices, streamB.deviceId]
-  );
-
-  const outputSheetProps = useMemo(() => {
-    if (!outputSheetTarget) return null;
-    if (outputSheetTarget.kind === 'stream') {
-      const isA = outputSheetTarget.slot === 'A';
-      return {
-        targetLabel: `Stream ${outputSheetTarget.slot}`,
-        selectedDeviceId: isA ? streamA.deviceId : streamB.deviceId,
-        otherStreamDeviceId: isA ? streamB.deviceId : streamA.deviceId,
-      };
-    }
-    const app = externalApps.find((a) => a.packageName === outputSheetTarget.packageName);
-    return {
-      targetLabel: app?.appName ?? 'External App',
-      selectedDeviceId: app?.assignedDeviceId ?? devices[0].id,
-      otherStreamDeviceId: undefined,
-    };
-  }, [outputSheetTarget, streamA.deviceId, streamB.deviceId, externalApps, devices]);
-
-  const navItems: { id: AppTab; label: string }[] = [
-    { id: 'output', label: 'Media Output' },
-    { id: 'external', label: 'External Apps' },
-    { id: 'tile', label: 'System Tile' },
-    { id: 'code', label: 'Android Code' },
-  ];
 
   return (
     <div className="min-h-screen bg-[#090B0E] text-[#F1F5F9] flex flex-col">
-      {/* Strict 3-Zone Top Bar Contract */}
-      <header className="sticky top-0 z-30 bg-[#090B0E]/90 backdrop-blur-md border-b border-white/[0.08]">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-8">
-          {/* Zone 1: Single text element wordmark */}
-          <button
-            type="button"
-            onClick={() => setActiveTab('output')}
-            className="text-lg font-bold tracking-tight text-white whitespace-nowrap shrink-0 text-left"
-          >
-            SplitStream Audio
-          </button>
+      <main className="flex-1 max-w-4xl w-full mx-auto px-4 sm:px-6 pt-8 sm:pt-12 pb-28 sm:pb-32">
+        <div className="mb-7 flex items-end justify-between gap-4 flex-wrap">
+          <div>
+            <div className="text-xs font-semibold tracking-wide text-slate-400 mb-1.5">
+              SplitStream Audio
+            </div>
+            <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-white text-balance">
+              {activeTab === 'output' ? 'Media output' : 'App routing'}
+            </h1>
+          </div>
 
-          {/* Zone 2: 4 clean single-line text nav links */}
-          <nav className="hidden md:flex items-center gap-7 text-sm font-medium">
-            {navItems.map((item) => {
-              const active = activeTab === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => setActiveTab(item.id)}
-                  className={`py-1 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
-                    active
-                      ? 'text-white border-[#3B82F6]'
-                      : 'text-slate-400 border-transparent hover:text-white'
-                  }`}
-                >
-                  {item.label}
-                </button>
-              );
-            })}
-          </nav>
-
-          {/* Zone 3: 1 primary CTA */}
-          <div className="shrink-0">
+          {activeTab === 'output' && (
             <button
               type="button"
-              onClick={handleDownloadAndroidProject}
-              className="min-h-[40px] px-4 py-2 rounded-xl bg-[#3B82F6] hover:bg-[#2563EB] text-xs font-semibold text-white inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0"
+              onClick={() => {
+                const shouldPlay = !(streamA.isPlaying && streamB.isPlaying);
+                engineRef.current?.setPlaying('A', shouldPlay);
+                engineRef.current?.setPlaying('B', shouldPlay);
+                engineRef.current?.setVolume('A', streamA.volume);
+                engineRef.current?.setVolume('B', streamB.volume);
+                engineRef.current?.setPanMode('A', streamA.panMode);
+                engineRef.current?.setPanMode('B', streamB.panMode);
+                setStreamA((prev) => ({ ...prev, isPlaying: shouldPlay }));
+                setStreamB((prev) => ({ ...prev, isPlaying: shouldPlay }));
+              }}
+              className="min-h-[40px] px-4 py-2 rounded-full bg-[#171B24] hover:bg-[#202634] border border-white/[0.08] text-xs font-semibold text-white transition-colors whitespace-nowrap"
             >
-              <Download className="w-4 h-4" />
-              <span className="hidden sm:inline">Download Android Project</span>
-              <span className="sm:hidden">Export ZIP</span>
+              {streamA.isPlaying && streamB.isPlaying ? 'Pause both' : 'Play both'}
             </button>
-          </div>
+          )}
         </div>
-      </header>
 
-      {/* Main Responsive Workspace Canvas */}
-      <main className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 pb-24 md:pb-12">
-        {/* Connected Audio Devices Header Bar (Always visible on Media Output & External Apps) */}
-        {(activeTab === 'output' || activeTab === 'external') && (
-          <section className="mb-7" aria-label="Connected audio devices">
-            <div className="flex items-end justify-between gap-4 mb-3.5 flex-wrap">
-              <div>
-                <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-white text-balance">
-                  {activeTab === 'output' ? 'Media output' : 'External app routing'}
-                </h1>
-                <p className="text-sm text-slate-400 mt-1">
-                  {activeTab === 'output'
-                    ? 'Play two streams simultaneously across separate devices or isolate them to Left and Right earbuds.'
-                    : 'Inspect active external media sessions, Bluetooth LE Audio support, and Shizuku / One UI companion routing.'}
-                </p>
-              </div>
-              <div className="text-xs text-slate-400 font-mono tabular-nums">
-                {devices.length} outputs detected · {isLeAudioSupported ? 'LE Audio Ready' : 'Classic A2DP'}
-              </div>
-            </div>
+        {activeTab === 'output' ? (
+          <div className="space-y-5">
+            <StreamPlayerCard
+              stream={streamA}
+              assignedDevice={device1}
+              audioLevel={meters.streamALevel}
+              accentHex="#38BDF8"
+              onTogglePlay={() => handleTogglePlay('A')}
+              onVolumeChange={(v) => handleVolumeChange('A', v)}
+              onOpenOutputPicker={() => setOutputSheetSlot('A')}
+              onOpenSourceModal={() => setSourceModalSlot('A')}
+              onCloseWebView={() => handleRestoreDemo('A')}
+            />
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-              {devices.slice(0, 4).map((device) => {
-                const usedByA = streamA.deviceId === device.id;
-                const usedByB = streamB.deviceId === device.id;
-                const activeCount = (usedByA ? 1 : 0) + (usedByB ? 1 : 0);
+            <StreamPlayerCard
+              stream={streamB}
+              assignedDevice={device2}
+              audioLevel={meters.streamBLevel}
+              accentHex="#F59E0B"
+              onTogglePlay={() => handleTogglePlay('B')}
+              onVolumeChange={(v) => handleVolumeChange('B', v)}
+              onOpenOutputPicker={() => setOutputSheetSlot('B')}
+              onOpenSourceModal={() => setSourceModalSlot('B')}
+              onCloseWebView={() => handleRestoreDemo('B')}
+            />
 
-                return (
-                  <button
-                    key={device.id}
-                    type="button"
-                    onClick={() => setOutputSheetTarget({ kind: 'stream', slot: 'A' })}
-                    className={`text-left rounded-2xl p-4 border transition-colors ${
-                      activeCount > 0
-                        ? 'bg-[#171C26] border-[#3B82F6]/45'
-                        : 'bg-[#14171D] border-white/[0.08] hover:border-white/15'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <DeviceTransportIcon
-                        transport={device.transport}
-                        className={`w-5 h-5 ${activeCount > 0 ? 'text-[#60A5FA]' : 'text-slate-400'}`}
-                      />
-                      <span className="text-xs font-mono tabular-nums text-slate-400">
-                        {typeof device.batteryPercent === 'number'
-                          ? `${device.batteryPercent}%`
-                          : device.sampleRateLabel}
-                      </span>
-                    </div>
-                    <div className="mt-3 text-sm font-semibold text-white truncate">
-                      {device.name}
-                    </div>
-                    <div className="mt-0.5 text-xs text-slate-400 truncate">
-                      {device.codecLabel}
-                      {usedByA && usedByB
-                        ? ' · Streams A & B'
-                        : usedByA
-                          ? ' · Stream A'
-                          : usedByB
-                            ? ' · Stream B'
-                            : ''}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </section>
-        )}
-
-        {/* TAB 1: Media Output (Primary Dual-Stream Panel + Pod Split + Companion) */}
-        {activeTab === 'output' && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            {/* Left Column: Active Dual-Stream Cards (Tier 1 Zero-Root ExoPlayer) */}
-            <div className="lg:col-span-7 space-y-5">
-              <div className="flex items-center justify-between">
-                <h2 className="text-sm font-semibold text-slate-300">
-                  Active Dual Streams (Tier 1 · Zero Root)
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const shouldPlay = !(streamA.isPlaying && streamB.isPlaying);
-                    engineRef.current?.setPlaying('A', shouldPlay);
-                    engineRef.current?.setPlaying('B', shouldPlay);
-                    engineRef.current?.setVolume('A', streamA.volume);
-                    engineRef.current?.setVolume('B', streamB.volume);
-                    engineRef.current?.setPanMode('A', streamA.panMode);
-                    engineRef.current?.setPanMode('B', streamB.panMode);
-                    setStreamA((prev) => ({ ...prev, isPlaying: shouldPlay }));
-                    setStreamB((prev) => ({ ...prev, isPlaying: shouldPlay }));
-                  }}
-                  className="text-xs font-medium text-[#60A5FA] hover:text-white transition-colors whitespace-nowrap"
-                >
-                  {streamA.isPlaying && streamB.isPlaying ? 'Pause both streams' : 'Play both streams'}
-                </button>
-              </div>
-
-              <StreamPlayerCard
-                stream={streamA}
-                assignedDevice={deviceA}
-                audioLevel={meters.streamALevel}
-                accentHex="#38BDF8"
-                onTogglePlay={() => handleTogglePlay('A')}
-                onVolumeChange={(v) => handleVolumeChange('A', v)}
-                onOpenOutputPicker={() => setOutputSheetTarget({ kind: 'stream', slot: 'A' })}
-                onOpenSourceModal={() => setSourceModalSlot('A')}
-                onCloseWebView={() => handleRestoreDemo('A')}
-              />
-
-              <StreamPlayerCard
-                stream={streamB}
-                assignedDevice={deviceB}
-                audioLevel={meters.streamBLevel}
-                accentHex="#F59E0B"
-                onTogglePlay={() => handleTogglePlay('B')}
-                onVolumeChange={(v) => handleVolumeChange('B', v)}
-                onOpenOutputPicker={() => setOutputSheetTarget({ kind: 'stream', slot: 'B' })}
-                onOpenSourceModal={() => setSourceModalSlot('B')}
-                onCloseWebView={() => handleRestoreDemo('B')}
-              />
-            </div>
-
-            {/* Right Column: Pod Split Mode Card + Tier 2 Companion Snapshot */}
-            <div className="lg:col-span-5 space-y-5">
-              <div className="flex items-center justify-between">
-                <h2 className="text-sm font-semibold text-slate-300">
-                  Earbud Channel Split &amp; Companion
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('code')}
-                  className="text-xs font-medium text-[#60A5FA] hover:text-white transition-colors whitespace-nowrap"
-                >
-                  Inspect Kotlin code
-                </button>
-              </div>
-
-              <PodSplitCard
-                enabled={podSplitEnabled}
-                swapped={podSplitSwapped}
-                streamATitle={streamA.title}
-                streamBTitle={streamB.title}
-                leftEarLevel={meters.leftEarLevel}
-                rightEarLevel={meters.rightEarLevel}
-                onToggle={handleTogglePodSplit}
-                onSwap={handleSwapPodChannels}
-              />
-
-              <ExternalAppsPanel
-                compact
-                devices={devices}
-                externalApps={externalApps}
-                shizukuMode={shizukuMode}
-                isLeAudioSupported={isLeAudioSupported}
-                onChangeShizukuMode={(mode) => {
-                  setShizukuMode(mode);
-                  setExternalDiagnostic(null);
-                }}
-                onToggleLeAudio={() => setIsLeAudioSupported((v) => !v)}
-                onPickExternalDevice={(app) =>
-                  setOutputSheetTarget({ kind: 'external', packageName: app.packageName })
-                }
-                diagnosticMessage={externalDiagnostic}
-                onTriggerCompanionShortcut={(label) =>
-                  setExternalDiagnostic(
-                    `Opened Android system shortcut: ${label}. On Samsung Galaxy devices this launches natively without root.`
-                  )
-                }
-              />
-            </div>
+            <PodSplitCard
+              enabled={podSplitEnabled}
+              swapped={podSplitSwapped}
+              streamATitle={streamA.title}
+              streamBTitle={streamB.title}
+              leftEarLevel={meters.leftEarLevel}
+              rightEarLevel={meters.rightEarLevel}
+              onToggle={handleTogglePodSplit}
+              onSwap={handleSwapPodChannels}
+            />
           </div>
-        )}
-
-        {/* TAB 2: Full External Apps & Tier 2 Architecture */}
-        {activeTab === 'external' && (
+        ) : (
           <ExternalAppsPanel
             devices={devices}
-            externalApps={externalApps}
+            externalApps={INITIAL_EXTERNAL_APPS}
+            primaryAppPackage={primaryAppPackage}
+            device1Id={device1.id}
+            device2Id={device2.id}
+            compatibility={compatibility}
             shizukuMode={shizukuMode}
             isLeAudioSupported={isLeAudioSupported}
+            onSelectPrimaryApp={setPrimaryAppPackage}
+            onPickDevice1={() => setOutputSheetSlot('A')}
+            onPickDevice2={() => setOutputSheetSlot('B')}
             onChangeShizukuMode={(mode) => {
               setShizukuMode(mode);
               setExternalDiagnostic(null);
             }}
-            onToggleLeAudio={() => setIsLeAudioSupported((v) => !v)}
-            onPickExternalDevice={(app) =>
-              setOutputSheetTarget({ kind: 'external', packageName: app.packageName })
-            }
+            onToggleLeAudio={() => {
+              setIsLeAudioSupported((v) => !v);
+              setExternalDiagnostic(null);
+            }}
+            onApplyRoute={handleApplyDualRoute}
+            onSwitchToPodSplit={() => {
+              if (!podSplitEnabled) handleTogglePodSplit();
+              handleTabChange('output');
+            }}
             diagnosticMessage={externalDiagnostic}
             onTriggerCompanionShortcut={(label) =>
-              setExternalDiagnostic(
-                `Dispatched native Android Intent for ${label}.`
-              )
+              setExternalDiagnostic(`Opened ${label} on Android.`)
             }
           />
         )}
-
-        {/* TAB 3: Quick Settings Tile & Foreground Service Preview */}
-        {activeTab === 'tile' && (
-          <div className="space-y-6">
-            <div>
-              <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-white">
-                System tile &amp; foreground service
-              </h1>
-              <p className="text-sm text-slate-400 mt-1">
-                Preview SplitStreamTileService in the Quick Settings shade, the persistent MediaPlayback notification, and Android 13–15 permissions.
-              </p>
-            </div>
-            <SystemTilePanel
-              streamA={streamA}
-              streamB={streamB}
-              deviceA={deviceA}
-              deviceB={deviceB}
-              podSplitEnabled={podSplitEnabled}
-              onOpenPanelFromTile={() => setActiveTab('output')}
-              onTogglePlayA={() => handleTogglePlay('A')}
-              onTogglePlayB={() => handleTogglePlay('B')}
-            />
-          </div>
-        )}
-
-        {/* TAB 4: Complete Native Android Studio Kotlin + Compose Project */}
-        {activeTab === 'code' && (
-          <div className="space-y-6">
-            <div>
-              <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-white">
-                Native Android Kotlin &amp; Jetpack Compose project
-              </h1>
-              <p className="text-sm text-slate-400 mt-1">
-                Complete MVVM Android Studio project with Media3 ExoPlayer, ChannelSplitAudioProcessor, ShizukuRouterHelper, TileService, and Material 3 UI.
-              </p>
-            </div>
-            <AndroidCodeExplorer onDownloadZip={handleDownloadAndroidProject} />
-          </div>
-        )}
       </main>
 
-      {/* Mobile Bottom Navigation Bar (under 15% mobile sticky cap, 44px+ hit targets) */}
-      <nav
-        aria-label="Mobile navigation"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-30 bg-[#0D1015]/95 backdrop-blur-md border-t border-white/[0.08]"
-      >
-        <div className="grid grid-cols-4 h-16">
-          {[
-            { id: 'output' as AppTab, label: 'Output', icon: Headphones },
-            { id: 'external' as AppTab, label: 'Apps', icon: Layers },
-            { id: 'tile' as AppTab, label: 'QS Tile', icon: SlidersHorizontal },
-            { id: 'code' as AppTab, label: 'Kotlin', icon: Code2 },
-          ].map((tab) => {
-            const Icon = tab.icon;
-            const active = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setActiveTab(tab.id)}
-                className={`flex flex-col items-center justify-center gap-1 min-h-[44px] transition-colors ${
-                  active ? 'text-[#60A5FA]' : 'text-slate-400'
-                }`}
-              >
-                <Icon className="w-5 h-5" />
-                <span className="text-[11px] font-medium">{tab.label}</span>
-              </button>
-            );
-          })}
-        </div>
-      </nav>
+      <FloatingGlassDock activeTab={activeTab} onSelectTab={handleTabChange} />
 
-      {/* Output Device Bottom Sheet */}
-      {outputSheetProps && (
-        <OutputDeviceSheet
-          isOpen={Boolean(outputSheetTarget)}
-          targetLabel={outputSheetProps.targetLabel}
-          devices={devices}
-          selectedDeviceId={outputSheetProps.selectedDeviceId}
-          otherStreamDeviceId={outputSheetProps.otherStreamDeviceId}
-          isLeAudioSupported={isLeAudioSupported}
-          onSelect={handleSelectOutputDevice}
-          onClose={() => setOutputSheetTarget(null)}
-        />
-      )}
+      <OutputDeviceSheet
+        isOpen={outputSheetSlot !== null}
+        targetLabel={outputSheetSlot === 'A' ? 'Device 1' : 'Device 2'}
+        devices={devices}
+        selectedDeviceId={outputSheetSlot === 'A' ? streamA.deviceId : streamB.deviceId}
+        otherStreamDeviceId={outputSheetSlot === 'A' ? streamB.deviceId : streamA.deviceId}
+        isLeAudioSupported={isLeAudioSupported}
+        onSelect={handleSelectOutputDevice}
+        onClose={() => setOutputSheetSlot(null)}
+      />
 
-      {/* Media Source Loader Modal */}
       {sourceModalSlot && (
         <MediaSourceModal
           isOpen={Boolean(sourceModalSlot)}

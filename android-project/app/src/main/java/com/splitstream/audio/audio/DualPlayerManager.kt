@@ -95,7 +95,7 @@ class DualPlayerManager(private val context: Context) {
                 context: Context,
                 enableFloatOutput: Boolean,
                 enableAudioTrackPlaybackParams: Boolean
-            ): AudioSink {
+            ): AudioSink? {
                 return DefaultAudioSink.Builder(context)
                     .setAudioProcessors(arrayOf(channelProcessor))
                     .build()

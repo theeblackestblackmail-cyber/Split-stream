@@ -61,7 +61,7 @@ export const StreamPlayerCard: React.FC<StreamPlayerCardProps> = ({
           <div className="min-w-0">
             <h3 className="text-base font-semibold text-white truncate">{stream.title}</h3>
             <div className="text-xs text-slate-400 flex items-center gap-1.5 flex-wrap mt-1">
-              <span>Stream {stream.id}</span>
+              <span>{stream.id === 'A' ? 'Device 1' : 'Device 2'}</span>
               <span aria-hidden="true">·</span>
               <span className="truncate max-w-[160px] sm:max-w-none">{stream.artistOrSource}</span>
               <span aria-hidden="true">·</span>
